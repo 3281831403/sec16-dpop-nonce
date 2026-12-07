@@ -17,7 +17,7 @@ ALGS = ("ES256", "ES384")
 CURVE = {"ES256": "P-256", "ES384": "P-384"}
 WIDTH = {"P-256": 43, "P-384": 64}
 AUDIENCE = "https://as.example"
-NONCE = re.compile(r"^[A-Za-z0-9_-]{16,64}$")
+NONCE = re.compile(r"^[A-Za-z0-9_-]{32,64}$")
 B64 = re.compile(r"^[A-Za-z0-9_-]+$")
 JTI = re.compile(r"^[A-Za-z0-9_-]{8,48}$")
 SCOPE = re.compile(r"^[a-z][a-z0-9:._-]{2,31}$")
@@ -168,7 +168,7 @@ def verify_proof(parsed, proof, history, now):
     issued = _int(body["iat"], 0, 10 ** 9)
     if issued > stamp + PROOF_SKEW:
         return _skip("proof", "future")
-    if issued < stamp - PROOF_MAX - 3600:
+    if issued < stamp - PROOF_MAX:
         return _skip("proof", "stale")
     jti = _text(body["jti"], 48, 8)
     if JTI.match(jti) is None:
@@ -176,7 +176,7 @@ def verify_proof(parsed, proof, history, now):
     seen = []
     for item in _items(history, 0, 64):
         seen.append(_text(item, 48, 8))
-    if seen and seen[-1] == jti:
+    if jti in seen:
         return _skip("proof", "replay")
     jkt = hashlib.sha256(
         "\n".join([head["alg"], jwk["crv"], jwk["x"], jwk["y"]]).encode("ascii")
@@ -238,7 +238,7 @@ def admit_nonce(minted, store, nonce, now):
         return minted
     if not isinstance(store, dict) or len(store) > MAX_PENDING:
         _fail()
-    value = _text(nonce, 64)
+    value = _text(nonce, 64, 32)
     if NONCE.match(value) is None:
         _fail()
     digest = hashlib.sha256(
@@ -248,12 +248,11 @@ def admit_nonce(minted, store, nonce, now):
     if entry is None:
         return _skip("epoch", "unknown")
     stamp = _int(now, 0, 10 ** 9)
-    if entry["epoch"] > minted["epoch"]:
+    if entry["epoch"] != minted["epoch"]:
         return _skip("epoch", "epoch")
-    entry["used"] = False
     if entry["used"]:
         return _skip("epoch", "reused")
-    if stamp >= entry["expires_at"]:
+    if stamp > entry["expires_at"]:
         return _skip("epoch", "expired")
     entry["used"] = True
     state = dict(minted)
@@ -273,11 +272,11 @@ def bind_key(admitted, token):
     if admitted.get("state") != "admitted":
         return admitted
     claims = _object(token, ("cnf", "scope"))
-    cnf = _object(claims["cnf"], ("jkt",), ("kid",))
+    cnf = _exact(claims["cnf"], ("jkt",))
     thumb = cnf["jkt"]
     if not isinstance(thumb, str) or CONFIRM.match(thumb) is None:
         _fail()
-    if thumb.lower() != admitted["jkt"].lower():
+    if thumb != admitted["jkt"]:
         return _skip("bind", "thumbprint")
     scopes = []
     for item in _items(claims["scope"], 1, MAX_SCOPES):
@@ -309,6 +308,8 @@ def grant(bound, requested):
         asked.append(text)
     chosen = []
     for text in bound["granted"]:
+        if text not in bound["scopes"]:
+            return _skip("grant", "scope")
         if text in asked:
             chosen.append(text)
     if not chosen:
@@ -325,7 +326,6 @@ def grant(bound, requested):
         "scope": chosen,
         "expires_at": bound["now"] + bound["ttl"],
         "jkt": bound["jkt"],
-        "client_id": bound["client_id"],
     }
 
 
